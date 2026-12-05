@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Parâmetros configuráveis via variável de ambiente
+OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3.5:4b}"
+OLLAMA_CODER_MODEL="${OLLAMA_CODER_MODEL:-qwen2.5-coder:7b}"
+OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-2m}"
+OLLAMA_MAX_LOADED_MODELS="${OLLAMA_MAX_LOADED_MODELS:-1}"
+XFCE_SHORTCUT="${XFCE_SHORTCUT:-<Primary><Alt>i}"
+XFCE_CODER_SHORTCUT="${XFCE_CODER_SHORTCUT:-<Primary><Alt>c}"
+
+SCRIPT_DIR="$HOME/scripts"
+SCRIPT_PATH="$SCRIPT_DIR/assistente.py"
+BIN_LINK="/usr/local/bin/ia"
+SGPT_DIR="$HOME/.config/shell_gpt"
+SGPT_RC="$SGPT_DIR/.sgptrc"
+BASHRC="$HOME/.bashrc"
+SYSTEMD_OVERRIDE_DIR="/etc/systemd/system/ollama.service.d"
+SYSTEMD_OVERRIDE_FILE="$SYSTEMD_OVERRIDE_DIR/override.conf"
+
+if [[ "${EUID}" -eq 0 ]]; then
+  echo "Erro: execute como usuário comum, não com sudo ou root." >&2
+  exit 1
+fi
+
+if ! command -v apt-get >/dev/null 2>&1; then
+  echo "Erro: este script requer um sistema baseado em Debian com apt-get." >&2
+  exit 1
+fi
+
+registrar_atalho_xfce() {
+  local shortcut="$1"
+  local cmd="$2"
+  local prop="/commands/custom/${shortcut}"
+  local existing_cmd=""
+
+  if existing_cmd="$(xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" 2>/dev/null)"; then
+    if [[ "$existing_cmd" == "$cmd" ]]; then
+      echo "Atalho ${shortcut} já configurado para '${cmd}'."
+    else
+      echo "Aviso: o atalho ${shortcut} já está vinculado a '${existing_cmd}'." >&2
+      echo "Nada foi sobrescrito. Para configurar manualmente em outra tecla, rode:" >&2
+      echo "  xfconf-query -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super>x' -n -t string -s '${cmd}'" >&2
+    fi
+  else
+    xfconf-query -c xfce4-keyboard-shortcuts -p "$prop" -n -t string -s "$cmd"
+    echo "Atalho ${shortcut} vinculado a '${cmd}'."
+  fi
+}
+
+echo "[1/9] Validando acesso sudo e instalando dependências APT..."
+sudo -v
+sudo apt-get update
+sudo apt-get install -y curl pipx python3 python3-requests zenity libnotify-bin
+
+echo "[2/9] Instalando ou validando o Ollama..."
+if command -v ollama >/dev/null 2>&1; then
+  echo "Ollama já instalado: $(ollama --version)"
+else
+  curl -fsSL https://ollama.com/install.sh | sh
+fi
+
+echo "[3/9] Configurando OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE} e OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS} no systemd..."
+sudo mkdir -p "$SYSTEMD_OVERRIDE_DIR"
+sudo tee "$SYSTEMD_OVERRIDE_FILE" >/dev/null <<EOF
+[Service]
+Environment="OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE}"
+Environment="OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS}"
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable ollama
+sudo systemctl restart ollama
+
+echo "Aguardando API local do Ollama responder na porta 11434..."
+ollama_ready=false
+for _ in $(seq 1 20); do
+  if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    ollama_ready=true
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$ollama_ready" != true ]]; then
+  echo "Erro: o serviço Ollama não respondeu em http://127.0.0.1:11434." >&2
+  echo "Verifique com: sudo systemctl status --no-pager ollama" >&2
+  exit 1
+fi
+
+echo "[4/9] Baixando modelos '${OLLAMA_MODEL}' e '${OLLAMA_CODER_MODEL}'..."
+if ! ollama pull "$OLLAMA_MODEL"; then
+  echo "Erro ao baixar '${OLLAMA_MODEL}'." >&2
+  exit 1
+fi
+
+if [[ "$OLLAMA_CODER_MODEL" != "$OLLAMA_MODEL" ]]; then
+  if ! ollama pull "$OLLAMA_CODER_MODEL"; then
+    echo "Erro ao baixar '${OLLAMA_CODER_MODEL}'." >&2
+    exit 1
+  fi
+fi
+
+echo "[5/9] Instalando ShellGPT com LiteLLM via pipx..."
+pipx ensurepath
+if pipx list --short 2>/dev/null | grep -q "^shell-gpt "; then
+  echo "shell-gpt já está instalado via pipx."
+else
+  pipx install "shell-gpt[litellm]"
+fi
+
+echo "[6/9] Gravando configuração do ShellGPT em ${SGPT_RC}..."
+mkdir -p "$SGPT_DIR"
+if [[ -f "$SGPT_RC" ]]; then
+  cp "$SGPT_RC" "${SGPT_RC}.bak.$(date +%Y%m%d%H%M%S)"
+fi
+
+cat > "$SGPT_RC" <<EOF
+DEFAULT_MODEL=ollama/${OLLAMA_MODEL}
+OPENAI_USE_FUNCTIONS=false
+USE_LITELLM=true
+API_BASE_URL=http://localhost:11434
+OPENAI_API_KEY=ollama
+EOF
+
+echo "[7/9] Criando assistente CLI/GUI em ${SCRIPT_PATH} e link ${BIN_LINK}..."
+mkdir -p "$SCRIPT_DIR"
+cat > "$SCRIPT_PATH" <<'EOF'
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import sys
+import requests
+
+MODELO = os.environ.get("OLLAMA_MODEL", "__OLLAMA_MODEL__")
+URL = "http://127.0.0.1:11434/api/generate"
+
+
+def limpar_resposta(texto: str) -> str:
+    texto = re.sub(r"<think>.*?</think>", "", texto, flags=re.DOTALL)
+    texto = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", texto.strip())
+    texto = re.sub(r"\s*```$", "", texto.strip())
+    return texto.strip()
+
+
+def perguntar_ia(pedido: str) -> str:
+    prompt = (
+        "Você é um especialista em Debian 13 Linux. Responda APENAS com o comando "
+        "bash exato para realizar o pedido abaixo, sem explicações, sem markdown "
+        f"e sem blocos de código.\nPedido: {pedido}"
+    )
+    payload = {
+        "model": MODELO,
+        "prompt": prompt,
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.1},
+    }
+    resposta = requests.post(URL, json=payload, timeout=120)
+    if resposta.status_code == 400:
+        payload.pop("think", None)
+        resposta = requests.post(URL, json=payload, timeout=120)
+    resposta.raise_for_status()
+    return limpar_resposta(resposta.json().get("response", ""))
+
+
+def notificar(titulo: str, mensagem: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", titulo, mensagem], check=False)
+
+
+def executar_no_terminal(comando: str) -> None:
+    runner = (
+        'printf "\\033[1;36m$ %s\\033[0m\\n\\n" "$1"; '
+        'bash -c "$1"; '
+        'status=$?; '
+        'printf "\\n\\033[1;33m[Finalizado com código %d]\\033[0m\\n" "$status"; '
+        'read -rp "Pressione Enter para fechar..." _'
+    )
+    if shutil.which("xfce4-terminal"):
+        subprocess.Popen(
+            ["xfce4-terminal", "-T", "Assistente IA", "-x", "bash", "-c", runner, "_", comando]
+        )
+        return
+
+    if shutil.which("x-terminal-emulator"):
+        subprocess.Popen(
+            ["x-terminal-emulator", "-e", "bash", "-c", runner, "_", comando]
+        )
+        return
+
+    resultado = subprocess.run(comando, shell=True, capture_output=True, text=True)
+    saida = (resultado.stdout or "") + ("\n" + resultado.stderr if resultado.stderr else "")
+    notificar("Assistente IA", f"Comando finalizado (código {resultado.returncode}).")
+    if shutil.which("zenity"):
+        subprocess.run(
+            [
+                "zenity",
+                "--text-info",
+                f"--title=Saída (código {resultado.returncode})",
+                "--width=700",
+                "--height=420",
+            ],
+            input=saida or "(sem saída)",
+            text=True,
+            check=False,
+        )
+
+
+def modo_gui() -> None:
+    if not shutil.which("zenity"):
+        notificar("Assistente IA", "Erro: zenity não está instalado.")
+        sys.exit(1)
+
+    entrada = subprocess.run(
+        [
+            "zenity",
+            "--entry",
+            f"--title=Assistente IA ({MODELO})",
+            "--text=Descreva a tarefa para gerar o comando:",
+            "--width=520",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if entrada.returncode != 0:
+        sys.exit(0)
+
+    pedido = entrada.stdout.strip()
+    if not pedido:
+        sys.exit(0)
+
+    progresso = subprocess.Popen(
+        [
+            "zenity",
+            "--progress",
+            "--pulsate",
+            "--no-cancel",
+            "--auto-close",
+            "--title=Assistente IA",
+            f"--text=Consultando {MODELO}...",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        comando = perguntar_ia(pedido)
+    except requests.RequestException as erro:
+        progresso.terminate()
+        subprocess.run(
+            [
+                "zenity",
+                "--error",
+                "--title=Assistente IA",
+                f"--text=Erro ao conectar ao Ollama ({URL}):\n{erro}",
+            ],
+            check=False,
+        )
+        sys.exit(1)
+    finally:
+        if progresso.poll() is None:
+            progresso.terminate()
+            try:
+                progresso.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                progresso.kill()
+
+    if not comando:
+        subprocess.run(
+            [
+                "zenity",
+                "--error",
+                "--title=Assistente IA",
+                "--text=O modelo retornou uma resposta vazia.",
+            ],
+            check=False,
+        )
+        sys.exit(1)
+
+    if "\n" in comando:
+        confirmacao = subprocess.run(
+            [
+                "zenity",
+                "--text-info",
+                "--editable",
+                "--title=Revisar e Executar Comando",
+                "--ok-label=Executar",
+                "--cancel-label=Cancelar",
+                "--width=640",
+                "--height=260",
+            ],
+            input=comando,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        confirmacao = subprocess.run(
+            [
+                "zenity",
+                "--entry",
+                "--title=Revisar e Executar Comando",
+                "--text=Revise ou edite o comando antes de executar:",
+                f"--entry-text={comando}",
+                "--ok-label=Executar",
+                "--cancel-label=Cancelar",
+                "--width=640",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    if confirmacao.returncode != 0:
+        sys.exit(0)
+
+    comando_final = confirmacao.stdout.strip()
+    if comando_final:
+        executar_no_terminal(comando_final)
+
+
+def modo_cli() -> None:
+    if len(sys.argv) < 2:
+        print("Uso: ia 'o que você quer fazer'  |  ia --gui")
+        sys.exit(1)
+
+    pedido = " ".join(sys.argv[1:])
+    print(f"Consultando {MODELO}...")
+    try:
+        comando = perguntar_ia(pedido)
+    except requests.RequestException as erro:
+        print(f"Erro ao conectar ao Ollama ({URL}): {erro}", file=sys.stderr)
+        sys.exit(1)
+
+    if not comando:
+        print("Erro: o modelo retornou uma resposta vazia.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"\nComando sugerido:\n  \033[1;32m{comando}\033[0m\n")
+    try:
+        confirmar = input("Executar agora? [s/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nExecução cancelada.")
+        sys.exit(0)
+
+    if confirmar == "s":
+        subprocess.run(comando, shell=True, check=False)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--gui":
+        modo_gui()
+    else:
+        modo_cli()
+EOF
+
+sed -i "s|__OLLAMA_MODEL__|${OLLAMA_MODEL}|g" "$SCRIPT_PATH"
+chmod +x "$SCRIPT_PATH"
+sudo ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
+
+echo "[8/9] Configurando aliases iacode e sgptcode em ${BASHRC}..."
+touch "$BASHRC"
+sed -i '/^# --- setup-ia-local start ---$/,/^# --- setup-ia-local end ---$/d' "$BASHRC"
+cat >> "$BASHRC" <<EOF
+# --- setup-ia-local start ---
+alias iacode='OLLAMA_MODEL=${OLLAMA_CODER_MODEL} ia'
+alias sgptcode='sgpt --model ollama/${OLLAMA_CODER_MODEL}'
+# --- setup-ia-local end ---
+EOF
+
+echo "[9/9] Configurando atalhos no XFCE (${XFCE_SHORTCUT} e ${XFCE_CODER_SHORTCUT})..."
+SHORTCUT_CMD="${BIN_LINK} --gui"
+CODER_SHORTCUT_CMD="/usr/bin/env OLLAMA_MODEL=${OLLAMA_CODER_MODEL} ${BIN_LINK} --gui"
+
+if command -v xfconf-query >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+  registrar_atalho_xfce "$XFCE_SHORTCUT" "$SHORTCUT_CMD"
+  registrar_atalho_xfce "$XFCE_CODER_SHORTCUT" "$CODER_SHORTCUT_CMD"
+else
+  echo "Sessão gráfica XFCE ou xfconf-query não detectada."
+  echo "Configure manualmente em: Configurações -> Teclado -> Atalhos de aplicativos"
+  echo "  Atalho padrão: ${SHORTCUT_CMD}"
+  echo "  Atalho coder:  ${CODER_SHORTCUT_CMD}"
+fi
+
+echo ""
+echo "Instalação concluída."
+echo "1. Recarregue o terminal atual: source ~/.bashrc"
+echo "2. Confira variáveis do Ollama: systemctl show --no-pager ollama -p Environment --value | tr ' ' '\n'"
+echo "3. Confira modelos instalados:  ollama list"
+echo "4. Teste CLI padrão/coder:      ia \"uso de disco\"  |  iacode \"script backup rsync\""
+echo "5. Teste GUI pelos atalhos:     ${XFCE_SHORTCUT} (padrão)  |  ${XFCE_CODER_SHORTCUT} (coder)"
